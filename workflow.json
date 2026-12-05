@@ -1,0 +1,302 @@
+{
+  "name": "FlowLedger - B2B Lead Enrichment Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "url": "=https://r.jina.ai/{{ $json.website }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "id": "9fb73a2e-c0d6-42f7-9f50-b600efb0228f",
+      "name": "2. Scrape Company Website",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        128,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const results = [];\nconst leads = $('1. Unpack Sheet Rows').all();\n\nfor (let i = 0; i < $input.all().length; i++) {\n  const rawHtml = $input.all()[i].json.data || '';\n  const lead = leads[i].json;\n  const cleanText = rawHtml\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim()\n    .slice(0, 3500);\n\n  results.push({\n    json: {\n      ...lead,\n      website_text: cleanText || 'Website blocked scraping or empty; evaluate based on known company profile.'\n    }\n  });\n}\nreturn results;"
+      },
+      "id": "041d9a78-74a2-4504-8998-01f963ac1ee5",
+      "name": "3. Clean HTML to Plain Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        336,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "key",
+              "value": "YOUR_GEMINI_API_KEY"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  contents: [{\n    parts: [{\n      text: `You are a senior GTM & Revenue Operations analyst for FlowLedger, a B2B FinTech API that helps European B2B SaaS and FinTech platforms automate instant SEPA payouts and invoice reconciliation.\\n\\nEvaluate this prospect:\\n- Company: ${$json.company_name}\\n- Website: ${$json.website}\\n- Contact: ${$json.contact_name} (${$json.contact_role})\\n- Website Content: ${$json.website_text}\\n\\nNote: If the website content says Vercel Security Checkpoint or blocked scraping, use your knowledge of ${$json.company_name} to evaluate them.\\n\\nScore fit from 0 to 100 (80-100 = high-fit European B2B SaaS/FinTech handling payments/HR/finance; 50-79 = moderate fit; 0-49 = poor fit like local retail/offline brick-and-mortar).\\n\\nReturn ONLY valid JSON with these exact keys:\\n{\\n  \"fit_score\": 85,\\n  \"icp_tier\": \"Tier A\",\\n  \"company_summary\": \"2 concise sentences on what the company does.\",\\n  \"pain_point\": \"1 specific operational bottleneck related to SEPA payouts, reconciliation, or financial workflows.\",\\n  \"email_opener\": \"1 natural, specific first sentence for a cold email to ${$json.contact_name} (no generic fluff like 'I hope this finds you well').\"\\n}`\n    }]\n  }],\n  generationConfig: {\n    responseMimeType: \"application/json\",\n    temperature: 0.2\n  }\n}) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1500
+            }
+          }
+        }
+      },
+      "id": "7558ac77-6126-4520-b7a3-c5eb17172bcd",
+      "name": "4. Gemini Lead Scoring & Opener",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -64,
+        144
+      ],
+      "retryOnFail": true,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const leads = $('1. Unpack Sheet Rows').all();\nconst aiResponses = $input.all();\nconst output = [];\n\nfor (let i = 0; i < aiResponses.length; i++) {\n  const lead = leads[i].json;\n  const rawText = aiResponses[i].json?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';\n  let enriched = {};\n  try {\n    enriched = JSON.parse(rawText);\n  } catch (e) {\n    enriched = { fit_score: 0, icp_tier: 'Error', company_summary: 'Parse failed', pain_point: '', email_opener: '' };\n  }\n  output.push({\n    json: {\n      row_number: lead.row_number,\n      company_name: lead.company_name,\n      website: lead.website,\n      contact_name: lead.contact_name,\n      contact_role: lead.contact_role,\n      fit_score: enriched.fit_score ?? 0,\n      icp_tier: enriched.icp_tier ?? '',\n      company_summary: enriched.company_summary ?? '',\n      pain_point: enriched.pain_point ?? '',\n      email_opener: enriched.email_opener ?? ''\n    }\n  });\n}\nreturn output;"
+      },
+      "id": "dfc769f8-4ec3-41a7-85e2-f7ed7c924b8c",
+      "name": "5. Parse Clean Lead Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-score",
+              "leftValue": "={{ Number($json.fit_score) }}",
+              "rightValue": 80,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8368d2d4-8b38-4ac2-8281-11597b0d96b4",
+      "name": "6. Route by ICP Score (>= 80)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        176,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "assign-a",
+              "name": "next_action",
+              "value": "Push to CRM + Send Personalized Outbound Sequence",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "1ad183d2-d495-4726-8536-ecc1a961f7f2",
+      "name": "7A. Tier A - Priority Outbound Ready",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        416,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "assign-bc",
+              "name": "next_action",
+              "value": "Suppress from Outbound / Log as Low Fit",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "7374d7f0-2975-47f5-9426-4ce72147afbc",
+      "name": "7B. Tier B/C - Nurture or Disqualify",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        416,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enrich-leads",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "751e6e24-7d23-4994-ba9d-09eab4b3e1aa",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -272,
+        0
+      ],
+      "webhookId": "446e3d5f-c354-414a-ab3f-5ef192690f6a"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.first().json.body?.rows || $input.first().json.rows || [];\nreturn rows.map(r => ({ json: r }));"
+      },
+      "id": "42b1b681-7afc-467f-9c3a-98bbffa6b81a",
+      "name": "1. Unpack Sheet Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -48,
+        0
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "2. Scrape Company Website": {
+      "main": [
+        [
+          {
+            "node": "3. Clean HTML to Plain Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Gemini Lead Scoring & Opener": {
+      "main": [
+        [
+          {
+            "node": "5. Parse Clean Lead Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Clean HTML to Plain Text": {
+      "main": [
+        [
+          {
+            "node": "4. Gemini Lead Scoring & Opener",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. Route by ICP Score (>= 80)": {
+      "main": [
+        [
+          {
+            "node": "7A. Tier A - Priority Outbound Ready",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "7B. Tier B/C - Nurture or Disqualify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Parse Clean Lead Output": {
+      "main": [
+        [
+          {
+            "node": "6. Route by ICP Score (>= 80)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "1. Unpack Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Unpack Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "2. Scrape Company Website",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner",
+    "executionTimeout": -1,
+    "availableInMCP": false,
+    "redactCallerExecutions": true
+  },
+  "versionId": "84ae4784-5211-49c1-999e-29b13cb96bd0",
+  "meta": {},
+  "nodeGroups": [],
+  "id": "eIWgnbEGSPt0PDXV",
+  "tags": []
+}
